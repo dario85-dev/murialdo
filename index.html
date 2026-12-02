@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Boschi Murialdo</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, -apple-system, sans-serif; }
+    #map { position: absolute; inset: 0; }
+    .panel {
+      position: absolute; z-index: 1000; top: 10px; left: 54px; max-width: 280px;
+      background: #fff; border-radius: 8px; box-shadow: 0 1px 6px rgba(0,0,0,.3); padding: 10px 12px;
+    }
+    .panel h1 { font-size: 15px; margin: 0 0 6px; }
+    .panel ul { list-style: none; margin: 0; padding: 0; }
+    .panel li { padding: 4px 0; border-top: 1px solid #eee; cursor: pointer; }
+    .panel li:hover { color: #b35c00; }
+    .panel .muted { color: #666; font-size: 12px; }
+    .panel .row { margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; }
+    .panel button, .panel a.btn {
+      font: inherit; font-size: 12px; padding: 4px 8px; border: 1px solid #ccc; border-radius: 6px;
+      background: #f7f7f7; color: #222; text-decoration: none; cursor: pointer;
+    }
+    #toggle { display: none; }
+    @media (max-width: 600px) {
+      .panel { left: 10px; right: 10px; top: auto; bottom: 24px; max-width: none; }
+      .panel.collapsed ul, .panel.collapsed .row, .panel.collapsed #pos { display: none; }
+      .panel.collapsed #measure-out:not(:empty) { display: block; }
+      #toggle { display: inline; float: right; }
+    }
+    .panel button.on { background: #ffe2b3; border-color: #e09000; }
+    #measure-out { margin-top: 6px; font-size: 13px; }
+    #measure-out:empty { display: none; }
+    .mpt { background: #fff; border: 2px solid #e00; border-radius: 50%; }
+    .leaflet-container.measuring { cursor: crosshair; }
+    .lbl { background: rgba(255,255,255,.85); border: 0; box-shadow: none; font-weight: 600; }
+  </style>
+</head>
+<body>
+<div id="map"></div>
+<div class="panel" id="panel">
+  <button id="toggle" type="button">☰</button>
+  <h1 id="title">Boschi – Murialdo</h1>
+  <ul id="list"></ul>
+  <div id="pos" class="muted"></div>
+  <div class="row">
+    <button id="locate" type="button">📍 Dove sono</button>
+    <a class="btn" href="data/particelle.gpx" download>GPX</a>
+    <a class="btn" href="data/particelle.kml" download>KML</a>
+  </div>
+  <div class="row" id="measure-tools">
+    <button id="m-dist" type="button" title="Clic sulla mappa per aggiungere punti">📏 Distanza</button>
+    <button id="m-area" type="button" title="Clic sulla mappa per aggiungere vertici">⬠ Area</button>
+    <button id="m-gps" type="button" hidden title="Aggiungi la posizione GPS attuale come punto">+ GPS</button>
+    <button id="m-undo" type="button" hidden>↶</button>
+    <button id="m-clear" type="button" hidden>✕</button>
+  </div>
+  <div id="measure-out"></div>
+  <p class="muted" style="margin:8px 0 0">Confini catastali indicativi (Agenzia Entrate, CC-BY 4.0): non hanno valore legale né precisione topografica.</p>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const COLORS = ['#ffb000', '#ff3d7f', '#00c2ff', '#7cff4f'];
+
+const base = {
+  'Satellite (Esri)': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 20, maxNativeZoom: 19, attribution: 'Imagery © Esri, Maxar, Earthstar Geographics' }),
+  'Topografica (OpenTopoMap)': L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
+    maxZoom: 20, maxNativeZoom: 17, attribution: '© OpenStreetMap, SRTM | © OpenTopoMap (CC-BY-SA)' }),
+  'OpenStreetMap': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 20, maxNativeZoom: 19, attribution: '© OpenStreetMap contributors' }),
+};
+
+// Catasto WMS only speaks EPSG:6706/4258 (lat/lon axis order), not 3857:
+// request each web-mercator tile by its geographic bbox (distortion negligible at tile scale).
+const GeoWMS = L.TileLayer.WMS.extend({
+  getTileUrl(coords) {
+    const b = this._tileCoordsToBounds(coords);
+    const bbox = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()].join(',');
+    return this._url + L.Util.getParamString(this.wmsParams, this._url) + '&CRS=EPSG:6706&BBOX=' + bbox;
+  },
+});
+const catastoWms = new GeoWMS('https://wms.cartografia.agenziaentrate.gov.it/inspire/wms/ows01.php', {
+  layers: 'CP.CadastralParcel,CP.CadastralZoning', format: 'image/png', transparent: true,
+  version: '1.3.0', maxZoom: 20, minZoom: 15, opacity: 0.5, attribution: 'Catasto © Agenzia delle Entrate (CC-BY 4.0)' });
+const hillshade = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}', {
+  maxZoom: 20, maxNativeZoom: 16, opacity: 0.45, attribution: 'Hillshade © Esri' });
+
+const map = L.map('map', { layers: [base['Satellite (Esri)']], zoomControl: true });
+L.control.scale({ imperial: false }).addTo(map);
+
+const fmt = n => n.toLocaleString('it-IT');
+const gmaps = (lat, lon) => `https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}`;
+
+async function load(path) {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return r.json();
+}
+
+(async () => {
+  const [parcels, foglio, others] = await Promise.all([
+    load('data/particelle.geojson'), load('data/foglio.geojson'), load('data/particelle_foglio.geojson'),
+  ]);
+
+  const fg = parseInt(foglio.features[0].properties.LABEL, 10);
+  document.getElementById('title').textContent = `Boschi – Murialdo, Foglio ${fg}`;
+  document.title = `Boschi Murialdo – Fg. ${fg}`;
+  const foglioLayer = L.geoJSON(foglio, { style: { color: '#fff', weight: 2, dashArray: '6 6', fill: false } });
+  const othersLayer = L.geoJSON(others, {
+    style: { color: '#ffffff', weight: 1, opacity: 0.6, fill: false },
+    onEachFeature: (f, l) => l.bindTooltip(`Part. ${f.properties.LABEL}`, { sticky: true }),
+  });
+
+  const list = document.getElementById('list');
+  const mine = L.geoJSON(parcels, {
+    style: f => {
+      const c = COLORS[parcels.features.indexOf(f) % COLORS.length];
+      return { color: c, weight: 3, fillColor: c, fillOpacity: 0.2 };
+    },
+    onEachFeature: (f, layer) => {
+      const p = f.properties;
+      const html = `<b>${p.name}</b><br>
+        Superficie: ${fmt(p.area_m2)} m² (${p.area_ha.toFixed(2)} ha)<br>
+        Perimetro: ~${fmt(p.perimeter_m)} m<br>
+        Centro: ${p.centroid_lat}, ${p.centroid_lon}<br>
+        <a href="${gmaps(p.centroid_lat, p.centroid_lon)}" target="_blank" rel="noopener">Navigatore</a>`;
+      layer.bindPopup(html);
+      layer.bindTooltip(p.LABEL, { permanent: true, direction: 'center', className: 'lbl' });
+      const li = document.createElement('li');
+      li.innerHTML = `<b>Part. ${p.LABEL}</b> <span class="muted">${fmt(p.area_m2)} m²</span>`;
+      li.onclick = () => { map.fitBounds(layer.getBounds(), { maxZoom: 19, padding: [40, 40] }); layer.openPopup(); };
+      list.appendChild(li);
+    },
+  }).addTo(map);
+
+  L.control.layers(base, {
+    'Particelle 117 e 179': mine,
+    [`Altre particelle Fg. ${fg}`]: othersLayer,
+    [`Limite Foglio ${fg}`]: foglioLayer,
+    'Catasto WMS (ufficiale)': catastoWms,
+    'Rilievo (hillshade)': hillshade,
+  }, { collapsed: true }).addTo(map);
+
+  map.fitBounds(mine.getBounds(), { padding: [60, 60], maxZoom: 18 });
+  window._mine = mine;
+})().catch(e => {
+  document.getElementById('pos').textContent = 'Errore caricamento dati: ' + e.message +
+    ' (apri con un server locale, es. python3 -m http.server)';
+});
+
+// Geolocation: show position and distance to each parcel centroid
+let me;
+document.getElementById('locate').onclick = () => map.locate({ setView: false, enableHighAccuracy: true, watch: true });
+map.on('locationfound', e => {
+  if (!me) {
+    me = { dot: L.circleMarker(e.latlng, { radius: 7, color: '#fff', weight: 2, fillColor: '#1a73e8', fillOpacity: 1 }).addTo(map),
+           acc: L.circle(e.latlng, { radius: e.accuracy, weight: 1, fillOpacity: 0.1 }).addTo(map) };
+    map.setView(e.latlng, Math.max(map.getZoom(), 17));
+  }
+  me.dot.setLatLng(e.latlng); me.acc.setLatLng(e.latlng).setRadius(e.accuracy);
+  const lines = [];
+  window._mine?.eachLayer(l => {
+    const p = l.feature.properties;
+    const d = map.distance(e.latlng, [p.centroid_lat, p.centroid_lon]);
+    lines.push(`Part. ${p.LABEL}: ${d < 1000 ? Math.round(d) + ' m' : (d / 1000).toFixed(1) + ' km'}`);
+  });
+  document.getElementById('pos').textContent = `Precisione ±${Math.round(e.accuracy)} m — ${lines.join(' · ')}`;
+});
+map.on('locationerror', e => { document.getElementById('pos').textContent = 'Posizione non disponibile: ' + e.message; });
+
+document.getElementById('toggle').onclick = () => document.getElementById('panel').classList.toggle('collapsed');
+
+// ---- Measure tool: distance (polyline) and area (polygon) ----
+const measure = { mode: null, pts: [], layer: L.layerGroup().addTo(map), shape: null };
+let lastFix = null;  // latest GPS position, for "+ GPS"
+map.on('locationfound', e => { lastFix = e.latlng; updateMeasureButtons(); });
+
+function polygonArea(latlngs) {
+  // Shoelace on a local equirectangular projection (GRS80 scale at mean latitude).
+  const lat0 = latlngs.reduce((a, p) => a + p.lat, 0) / latlngs.length;
+  const phi = lat0 * Math.PI / 180;
+  const kx = 111412.84 * Math.cos(phi) - 93.5 * Math.cos(3 * phi);
+  const ky = 111132.92 - 559.82 * Math.cos(2 * phi) + 1.175 * Math.cos(4 * phi);
+  let a = 0;
+  for (let i = 0; i < latlngs.length; i++) {
+    const p = latlngs[i], q = latlngs[(i + 1) % latlngs.length];
+    a += p.lng * kx * q.lat * ky - q.lng * kx * p.lat * ky;
+  }
+  return Math.abs(a / 2);
+}
+const pathLength = (pts, closed) => pts.reduce((d, p, i) =>
+  i === 0 ? (closed && pts.length > 2 ? map.distance(pts[pts.length - 1], p) : 0) : d + map.distance(pts[i - 1], p), 0);
+const fmtLen = m => m < 1000 ? `${fmt(Math.round(m))} m` : `${(m / 1000).toFixed(2).replace('.', ',')} km`;
+const fmtArea = m2 => m2 < 10000 ? `${fmt(Math.round(m2))} m²` : `${fmt(Math.round(m2))} m² (${(m2 / 10000).toFixed(2).replace('.', ',')} ha)`;
+
+function redrawMeasure() {
+  measure.layer.clearLayers();
+  const pts = measure.pts, out = document.getElementById('measure-out');
+  pts.forEach(p => L.circleMarker(p, { radius: 4, color: '#e00', weight: 2, fillColor: '#fff', fillOpacity: 1 }).addTo(measure.layer));
+  if (measure.mode === 'area' && pts.length > 2) {
+    L.polygon(pts, { color: '#e00', weight: 2, fillOpacity: 0.15, interactive: false }).addTo(measure.layer);
+  } else if (pts.length > 1) {
+    L.polyline(pts, { color: '#e00', weight: 2, dashArray: '5 5', interactive: false }).addTo(measure.layer);
+  }
+  if (!measure.mode && !pts.length) { out.textContent = ''; return; }
+  if (measure.mode === 'dist' || (!measure.mode && measure.lastMode === 'dist')) {
+    out.innerHTML = pts.length < 2 ? 'Clic sulla mappa per aggiungere punti'
+      : `<b>Distanza: ${fmtLen(pathLength(pts, false))}</b> <span class="muted">(${pts.length} punti)</span>`;
+  } else {
+    out.innerHTML = pts.length < 3 ? 'Clic sulla mappa per aggiungere almeno 3 vertici'
+      : `<b>Area: ${fmtArea(polygonArea(pts))}</b><br><span class="muted">Perimetro ${fmtLen(pathLength(pts, true))} · ${pts.length} vertici</span>`;
+  }
+}
+
+function updateMeasureButtons() {
+  document.getElementById('m-dist').classList.toggle('on', measure.mode === 'dist');
+  document.getElementById('m-area').classList.toggle('on', measure.mode === 'area');
+  document.getElementById('m-gps').hidden = !measure.mode || !lastFix;
+  document.getElementById('m-undo').hidden = !measure.pts.length;
+  document.getElementById('m-clear').hidden = !measure.pts.length && !measure.mode;
+}
+
+function setMode(mode) {
+  const switching = measure.mode !== mode;
+  if (switching && mode) measure.pts = [];  // each start is a new measurement
+  measure.mode = switching ? mode : null;  // second click on the active button stops measuring
+  if (mode) measure.lastMode = mode;
+  map.getContainer().classList.toggle('measuring', !!measure.mode);
+  measure.mode ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable();
+  redrawMeasure(); updateMeasureButtons();
+}
+
+map.on('click', e => {
+  if (!measure.mode) return;
+  const prev = measure.pts[measure.pts.length - 1];
+  // a double-click also fires two clicks: ignore points on top of the previous one
+  if (prev && map.latLngToContainerPoint(prev).distanceTo(e.containerPoint) < 6) return;
+  measure.pts.push(e.latlng); redrawMeasure(); updateMeasureButtons();
+});
+map.on('dblclick', () => { if (measure.mode) setMode(measure.mode); });  // double-click ends
+map.on('popupopen', e => { if (measure.mode) map.closePopup(e.popup); });  // no popups while measuring
+
+document.getElementById('m-dist').onclick = () => setMode('dist');
+document.getElementById('m-area').onclick = () => setMode('area');
+document.getElementById('m-gps').onclick = () => { if (lastFix) { measure.pts.push(lastFix); redrawMeasure(); updateMeasureButtons(); } };
+document.getElementById('m-undo').onclick = () => { measure.pts.pop(); redrawMeasure(); updateMeasureButtons(); };
+document.getElementById('m-clear').onclick = () => { measure.pts = []; measure.lastMode = null; setMode(null); };
+document.addEventListener('keydown', e => {
+  if (!measure.mode) return;
+  if (e.key === 'Escape' || e.key === 'Enter') setMode(measure.mode);
+  if (e.key === 'Backspace') document.getElementById('m-undo').click();
+});
+L.DomEvent.disableClickPropagation(document.getElementById('panel'));
+</script>
+</body>
+</html>
